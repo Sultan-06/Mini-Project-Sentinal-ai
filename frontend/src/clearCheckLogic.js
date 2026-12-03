@@ -10,143 +10,134 @@ export const LINK_EXAMPLES = {
   wiki: "https://en.wikipedia.org/wiki/Internet_safety",
 };
 
-export function buildMessageHeuristicResult(text) {
-  const lower = text.toLowerCase();
-  const rules = [
-    ["urgent", "It tries to rush you with urgent wording so you don't stop to think.", 22],
-    ["immediately", "It pressures you to act right away, a very common scam tactic.", 18],
-    ["blocked", "It threatens that your account will be blocked or closed.", 24],
-    ["suspended", "It threatens that your account has been suspended.", 24],
-    ["kyc", "It asks you to update KYC through a text message, which real banks don't do via random links.", 22],
-    ["otp", "It asks for an OTP or secret code — real companies never ask you to share these.", 30],
-    ["pin", "It mentions sharing a PIN or password.", 26],
-    ["password", "It asks for your password or login information.", 26],
-    ["congratulations", "It claims you've unexpectedly won something out of the blue.", 18],
-    ["lucky draw", "Unexpected lottery or lucky draw winnings are almost always fake.", 28],
-    ["won", "It promises surprise prize money or rewards.", 16],
-    ["processing fee", "It asks you to pay a fee upfront to receive money or a prize.", 30],
-    ["registration fee", "Asking for an upfront fee is a classic warning sign of a scam.", 28],
-    ["upi", "It asks you to send a payment directly via UPI to an unverified person.", 18],
-    ["http://", "It includes an older, unencrypted web link that looks unsafe.", 22],
-    ["click", "It pushes you to click an unfamiliar link.", 12],
-    ["midnight", "It sets an artificial deadline to make you feel pressured.", 14],
-  ];
-
-  let score = 0;
-  const matchedPhrases = [];
-  const reasons = [];
-  rules.forEach(([phrase, reason, weight]) => {
-    if (lower.includes(phrase)) {
-      score += weight;
-      matchedPhrases.push(phrase);
-      if (!reasons.includes(reason)) reasons.push(reason);
-    }
-  });
-
-  let status = "safe";
-  let title = "Looks Safe";
-  let subtitle = "We didn't spot any common scam tricks or pushy language in this message.";
-  let confidence = 93;
-  let advice = "This message reads like a normal update. Even so, never share secret codes or bank details if someone unexpectedly asks later.";
-
-  if (score >= 52) {
-    status = "danger";
-    title = "Likely a Scam";
-    subtitle = "This message shows several strong warning signs commonly used by scammers.";
-    confidence = Math.min(98, Math.round(80 + score * 0.16));
-    advice = "Don't reply, don't tap any links, and never share any codes or money. If you're worried about your account, call the official number on the back of your card.";
-  } else if (score >= 22) {
-    status = "caution";
-    title = "Be Careful";
-    subtitle = "A few phrases here look slightly unusual and worth double-checking before you act.";
-    confidence = Math.min(86, Math.round(68 + score * 0.35));
-    advice = "Pause before replying or clicking anything. If this claims to be from someone you know or a company you use, contact them directly through their official app or number.";
-  } else {
-    reasons.push(
-      "The tone is calm and doesn't pressure you to act urgently.",
-      "It doesn't ask you to share secret codes, passwords, or unexpected payments.",
-    );
-  }
-
-  return { type: "message", status, title, subtitle, confidence, originalText: text, matchedPhrases, reasons: reasons.slice(0, 3), advice };
+function clampConfidence(value) {
+  const num = Math.round(Number(value));
+  if (Number.isNaN(num)) return 0;
+  return Math.min(100, Math.max(0, num));
 }
 
-export function buildLinkHeuristicResult(rawUrl) {
-  let cleaned = rawUrl.trim();
-  if (!/^https?:\/\//i.test(cleaned)) cleaned = "http://" + cleaned;
+export function mapMessageApiResult(data, originalText) {
+  const verdict = data?.verdict;
+  const statusMap = {
+    safe: {
+      status: "safe",
+      title: "Looks Safe",
+      subtitle: "No obvious scam patterns or manipulative urgency were detected in this message.",
+    },
+    suspicious: {
+      status: "caution",
+      title: "Be Careful",
+      subtitle: "Some signals in this message look unusual and worth double-checking before you act.",
+    },
+    fraud: {
+      status: "danger",
+      title: "Likely a Scam",
+      subtitle: "This message shows strong warning signs commonly used in scams or phishing.",
+    },
+  };
+  const meta = statusMap[verdict] || statusMap.suspicious;
 
-  let parsed;
+  return {
+    type: "message",
+    status: meta.status,
+    title: meta.title,
+    subtitle: meta.subtitle,
+    confidence: clampConfidence(data?.confidence),
+    originalText,
+    reasons: Array.isArray(data?.reasons) ? data.reasons : [],
+    advice: typeof data?.advice === "string" ? data.advice : "",
+  };
+}
+
+export function mapLinkApiResult(data, originalUrl) {
+  const verdict = data?.verdict;
+  const statusMap = {
+    safe: {
+      status: "safe",
+      title: "Looks Safe",
+      subtitle: "No obvious phishing indicators were found in this web address.",
+    },
+    suspicious: {
+      status: "caution",
+      title: "Be Careful",
+      subtitle: "This link has some warning signs — verify the sender before opening it.",
+    },
+    fraud: {
+      status: "danger",
+      title: "Likely a Scam Link",
+      subtitle: "This link shows strong signs of phishing or brand impersonation.",
+    },
+  };
+  const meta = statusMap[verdict] || statusMap.suspicious;
+
+  let realDomain = originalUrl.trim();
   try {
-    parsed = new URL(cleaned);
+    const normalized = /^https?:\/\//i.test(realDomain) ? realDomain : `http://${realDomain}`;
+    realDomain = new URL(normalized).hostname.toLowerCase();
   } catch {
-    throw new Error("That doesn't look like a complete website link. Try pasting the full address.");
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  const isHttps = parsed.protocol === "https:";
-  const parts = host.split(".");
-  const tld = parts.length > 1 ? "." + parts[parts.length - 1] : "";
-  const shorteners = ["bit.ly", "tinyurl.com", "t.co", "rb.gy", "is.gd", "ow.ly", "cutt.ly"];
-  const riskyTlds = [".xyz", ".top", ".tk", ".ml", ".click", ".gq", ".cf", ".work"];
-  const trustedDomains = ["wikipedia.org", "google.com", "apple.com", "microsoft.com", "amazon.com", "github.com", "gov.in"];
-  const isShortener = shorteners.some((domain) => host === domain || host.endsWith("." + domain));
-  const hasRiskyTld = riskyTlds.includes(tld);
-  const isTrusted = trustedDomains.some((domain) => host === domain || host.endsWith("." + domain));
-  const looksLikeSpoof = !isTrusted && /(bank|hdfc|sbi|icici|paypal|paypa1|arnazon|amazon|google|g00gle|apple|verify|secure-login|update-account)/i.test(host);
-
-  let risk = 0;
-  const reasons = [];
-  if (!isHttps) {
-    risk += 30;
-    reasons.push("This website does not use a secure padlock connection (HTTPS), so anything you type isn't protected.");
-  }
-  if (looksLikeSpoof) {
-    risk += 38;
-    reasons.push("The web address tries to imitate a well-known bank or trusted service, even though it isn't their real website.");
-  }
-  if (hasRiskyTld) {
-    risk += 26;
-    reasons.push(`The ending "${tld}" is very commonly used by temporary fake websites.`);
-  }
-  if (isShortener) {
-    risk += 38;
-    reasons.push("This is a shortened link, which hides the real website address until after you click it.");
-  }
-
-  let status = "safe";
-  let title = "Looks Safe";
-  let subtitle = "This link points to a recognizable, securely encrypted website.";
-  let confidence = 94;
-  let advice = "This website looks trustworthy. Still, always double-check the address bar before entering any passwords or card numbers.";
-  if (risk >= 60) {
-    status = "danger";
-    title = "Likely a Scam Link";
-    subtitle = "This link has strong signs of a fake website trying to steal logins or personal details.";
-    confidence = Math.min(97, Math.round(78 + risk * 0.2));
-    advice = "Do not open this link or sign in on it. Instead, type the company's real website into your browser yourself or use their official app.";
-  } else if (risk >= 30) {
-    status = "caution";
-    title = "Be Careful";
-    subtitle = "We can't fully confirm where this link leads or who runs it.";
-    confidence = 82;
-    advice = "Only tap this link if you personally know and trust the sender. Never type passwords or bank details after opening a shortened or unfamiliar link.";
-  } else {
-    reasons.push(
-      "It uses a standard secure connection (HTTPS) to keep your browsing private.",
-      "The web address matches a clean, genuine domain without lookalike tricks.",
-    );
+    // Keep trimmed input if URL cannot be parsed client-side
   }
 
   return {
-    type: "link", status, title, subtitle, confidence, originalUrl: rawUrl.trim(), realDomain: host,
-    checks: [
-      { label: "Website Security", status: isHttps ? "safe" : "danger", text: isHttps ? "Uses a secure encrypted connection (HTTPS)" : "Not encrypted — missing secure padlock" },
-      { label: "Domain Trust", status: hasRiskyTld ? "danger" : isShortener ? "caution" : "safe", text: hasRiskyTld ? `Uses a high-risk website ending (${tld})` : isShortener ? "Hides the final destination behind a shortener" : "Clean, standard website address" },
-      { label: "Lookalike Check", status: looksLikeSpoof ? "danger" : "safe", text: looksLikeSpoof ? "Looks like it is impersonating a known brand" : "No brand impersonation spotted" },
-    ],
-    reasons: reasons.slice(0, 3),
-    advice,
+    type: "link",
+    status: meta.status,
+    title: meta.title,
+    subtitle: meta.subtitle,
+    confidence: clampConfidence(data?.confidence),
+    originalUrl: originalUrl.trim(),
+    realDomain,
+    reasons: Array.isArray(data?.reasons) ? data.reasons : [],
+    advice: typeof data?.advice === "string" ? data.advice : "",
   };
+}
+
+export function mapImageApiResult(data, imageUrl, fileName) {
+  const verdict = data?.verdict;
+  const statusMap = {
+    real: {
+      status: "safe",
+      title: "No Obvious Manipulation Found",
+      subtitle: "No obvious signs of AI generation or manipulation were found in this image.",
+      advice: "Automated checks cannot prove an image is authentic. Still verify the source and context before trusting or sharing it.",
+    },
+    uncertain: {
+      status: "caution",
+      title: "Uncertain — Worth Double-Checking",
+      subtitle: "Some visual or metadata signals are inconclusive or suggest possible editing.",
+      advice: "Ask where this photo originally came from before trusting it for anything important.",
+    },
+    likely_fake: {
+      status: "danger",
+      title: "Likely AI-Generated or Manipulated",
+      subtitle: "This image shows strong signs of AI generation, compositing, or manipulation.",
+      advice: "Treat this image with caution and avoid sharing it as real proof. If it was sent to verify identity, ask for a live video call.",
+    },
+  };
+  const meta = statusMap[verdict] || statusMap.uncertain;
+
+  return {
+    type: "photo",
+    status: meta.status,
+    title: meta.title,
+    subtitle: meta.subtitle,
+    confidence: clampConfidence(data?.confidence),
+    imageUrl,
+    fileName,
+    reasons: Array.isArray(data?.reasons) ? data.reasons : [],
+    advice: meta.advice,
+  };
+}
+
+export function dataUrlToFile(dataUrl, fileName) {
+  const [header, base64] = dataUrl.split(",");
+  const mimeMatch = header.match(/data:([^;]+);base64/);
+  const mime = mimeMatch ? mimeMatch[1] : "image/png";
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new File([bytes], fileName, { type: mime });
 }
 
 export function generateSamplePhotoCanvas(type) {
@@ -197,36 +188,4 @@ export function generateSamplePhotoCanvas(type) {
   ctx.fillStyle = type === "ai" ? "#DC2626" : "#059669";
   ctx.fillText(label,32,40); ctx.restore();
   return canvas.toDataURL("image/png");
-}
-
-export function buildPhotoResult(selectedPhoto) {
-  const name = (selectedPhoto.fileName || "").toLowerCase();
-  let isAi = selectedPhoto.sampleType === "ai";
-  let isUncertain = selectedPhoto.sampleType === null && /(edit|filter|whatsapp|screenshot|render)/.test(name);
-  if (selectedPhoto.sampleType === null && /(ai|midjourney|dalle|stable|fake|generated|synth|deepfake)/.test(name)) isAi = true;
-  if (isAi) {
-    return {
-      type:"photo", status:"danger", title:"Likely AI-Generated", subtitle:"This photo shows smooth patterns and lighting clues often left behind by AI image tools.", confidence:92,
-      imageUrl:selectedPhoto.dataUrl, fileName:selectedPhoto.fileName,
-      pills:[{label:"Natural Lighting & Skin",state:"danger",note:"Unusually smooth glow"},{label:"Fine Detail Consistency",state:"caution",note:"Soft blended edges"},{label:"Digital Editing Clues",state:"danger",note:"AI creation patterns found"}],
-      reasons:["The lighting and surface smoothness look overly polished compared to a regular camera photo.","Fine background details show subtle patterns commonly created by AI generators.","Normal camera details that usually come with real photos appear to be missing."],
-      advice:"Treat this image with caution and avoid sharing it as real news or proof. If someone sent it to verify their identity, ask for a live video call instead.",
-    };
-  }
-  if (isUncertain) {
-    return {
-      type:"photo", status:"caution", title:"Be Careful — Possibly Edited", subtitle:"We couldn't confirm if this photo is completely untouched. It may be heavily filtered or re-saved.", confidence:76,
-      imageUrl:selectedPhoto.dataUrl, fileName:selectedPhoto.fileName,
-      pills:[{label:"Natural Lighting & Skin",state:"safe",note:"Looks mostly natural"},{label:"Fine Detail Consistency",state:"caution",note:"Slightly compressed"},{label:"Digital Editing Clues",state:"caution",note:"Re-saved or filtered"}],
-      reasons:["Messaging apps and photo filters often remove original camera details when saving.","Some areas look slightly smoothed, which can happen from either phone beauty filters or editing."],
-      advice:"Ask where the photo originally came from before trusting it for anything important, especially if it involves money or breaking news.",
-    };
-  }
-  return {
-    type:"photo", status:"safe", title:"Looks Safe & Real", subtitle:"This photo looks consistent with a genuine picture taken by a real camera.", confidence:91,
-    imageUrl:selectedPhoto.dataUrl, fileName:selectedPhoto.fileName,
-    pills:[{label:"Natural Lighting & Skin",state:"safe",note:"Consistent shadows & light"},{label:"Fine Detail Consistency",state:"safe",note:"Natural camera texture"},{label:"Digital Editing Clues",state:"safe",note:"No AI patterns spotted"}],
-    reasons:["The light, shadows, and natural texture match what real camera lenses capture.","We didn't find the telltale repeating patterns or artificial smoothing made by AI generators."],
-    advice:"This photo appears authentic. As a good habit, still check the context of where a photo was posted before sharing it widely.",
-  };
 }
