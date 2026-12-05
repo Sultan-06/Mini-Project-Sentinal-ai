@@ -9,6 +9,223 @@ import {
   generateSamplePhotoCanvas,
 } from './clearCheckLogic'
 
+const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/+$/, '')
+
+async function postDetectEndpoint(endpoint, body) {
+  const controller = new AbortController()
+  const timeoutId = window.setTimeout(() => controller.abort(), 30000)
+
+  try {
+    const response = await fetch(`${API_URL}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+
+    if (!response.ok) {
+      let detail = `Backend returned an error (${response.status}).`
+      try {
+        const errorBody = await response.json()
+        if (typeof errorBody?.detail === 'string') {
+          detail = errorBody.detail
+        } else if (Array.isArray(errorBody?.detail) && errorBody.detail[0]?.msg) {
+          detail = errorBody.detail[0].msg
+        }
+      } catch {
+        // Ignore invalid JSON error bodies
+      }
+      throw new Error(detail)
+    }
+
+    return await response.json()
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      throw new Error(`Request timed out while waiting for ${API_URL}. Please check if the backend server is responding.`)
+    }
+    if (error instanceof TypeError) {
+      throw new Error(`Backend server is offline or unreachable at ${API_URL}. Make sure FastAPI is running on port 8000.`)
+    }
+    throw error
+  } finally {
+    window.clearTimeout(timeoutId)
+  }
+}
+
+const SCAM_HIGHLIGHT_PATTERN =
+  /(https?:\/\/\S+|www\.\S+|\b(?:bit\.ly|tinyurl\.com|t\.co|rb\.gy|is\.gd|ow\.ly|cutt\.ly|shorturl\.at)\S*|\b(?:urgent(?:ly)?|immediately|act now|blocked|suspended|deactivated|frozen|expired|kyc|re-?kyc|pan(?:\s+card)?|aadhaar|aadhar|upi\s*pin|mpin|cvv|otp|lottery|lucky\s*draw|jackpot|prize|congratulations|cashback|part[- ]?time\s+job|processing\s+fee|registration\s+fee|midnight)\b)/gi
+
+function extractHighlightPhrases(text) {
+  const matches = text.match(SCAM_HIGHLIGHT_PATTERN) || []
+  return [...new Set(matches.map((item) => item.toLowerCase()))]
+}
+
+function mapSmishingResponseToResult(text, data) {
+  const verdict = String(data?.verdict || 'SAFE').toUpperCase()
+  const riskLevel = String(data?.risk_level || (verdict === 'SCAM' ? 'HIGH' : 'LOW')).toUpperCase()
+  const confidence = Number.isFinite(Number(data?.confidence)) ? Number(data.confidence) : 0
+  const scamProbability = Number.isFinite(Number(data?.scam_probability)) ? Number(data.scam_probability) : 0
+  const reasons = Array.isArray(data?.reasons) && data.reasons.length > 0
+    ? data.reasons
+    : ['Message analysis completed.']
+
+  let status = 'safe'
+  let title = 'Looks Safe'
+  let subtitle = 'The AI model found no strong scam or smishing warning signs in this message.'
+  let advice = 'This message looks genuine. Even so, never share your OTP, UPI PIN, CVV, or passwords with anyone.'
+
+  if (riskLevel === 'HIGH' || (verdict === 'SCAM' && riskLevel !== 'MEDIUM')) {
+    status = 'danger'
+    title = 'Likely a Scam'
+    subtitle = 'Our DistilBERT scam detector flagged high-risk smishing patterns in this message.'
+    advice = "Do not reply, tap any links, or share OTPs, KYC details, PINs, or money. If you're unsure, contact the company using its official app or helpline."
+  } else if (riskLevel === 'MEDIUM') {
+    status = 'caution'
+    title = verdict === 'SCAM' ? 'Suspicious Message' : 'Be Careful'
+    subtitle = verdict === 'SCAM'
+      ? 'Our AI model detected possible scam signals worth double-checking before you act.'
+      : 'Some signals look borderline. Verify the sender before taking any action.'
+    advice = 'Pause before replying or clicking anything. Verify this request directly through the official website, app, or customer care number.'
+  }
+
+  return {
+    type: 'message',
+    status,
+    title,
+    subtitle,
+    confidence,
+    verdict,
+    riskLevel,
+    scamProbability,
+    originalText: text,
+    matchedPhrases: verdict === 'SAFE' && riskLevel === 'LOW' ? [] : extractHighlightPhrases(text),
+    reasons,
+    advice,
+  }
+}
+
+function mapUrlResponseToResult(rawUrl, data) {
+  const verdict = String(data?.verdict || 'SAFE').toUpperCase()
+  const riskLevel = String(data?.risk_level || (verdict === 'PHISHING' ? 'HIGH' : 'LOW')).toUpperCase()
+  const confidence = Number.isFinite(Number(data?.confidence)) ? Number(data.confidence) : 0
+  const phishingProbability = Number.isFinite(Number(data?.phishing_probability)) ? Number(data.phishing_probability) : 0
+  const modelProbability = Number.isFinite(Number(data?.model_probability)) ? Number(data.model_probability) : 0
+  const analyzedUrl = data?.analyzed_url || rawUrl
+  const checksData = data?.checks || {}
+  const domain = checksData.domain || rawUrl
+  const isHttps = Boolean(checksData.is_https)
+  const sslValid = checksData.ssl_valid
+  const dnsResolves = Boolean(checksData.dns_resolves)
+  const domainAgeDays = typeof checksData.domain_age_days === 'number' ? checksData.domain_age_days : null
+  const hasIpAddress = Boolean(checksData.has_ip_address)
+  const isShortened = Boolean(checksData.is_shortened)
+  const urlLength = typeof checksData.url_length === 'number' ? checksData.url_length : analyzedUrl.length
+  const reasons = Array.isArray(data?.reasons) && data.reasons.length > 0
+    ? data.reasons
+    : ['URL analysis completed.']
+
+  let status = 'safe'
+  let title = 'Looks Safe'
+  let subtitle = 'URLBERT AI and live domain checks found no common phishing indicators.'
+  let advice = 'This website looks trustworthy. Still, always check the address bar carefully before signing in or entering card details.'
+
+  if (riskLevel === 'HIGH' || (verdict === 'PHISHING' && riskLevel !== 'MEDIUM')) {
+    status = 'danger'
+    title = 'Likely a Phishing Link'
+    subtitle = 'Our hybrid URLBERT AI and domain inspection flagged strong signs of a phishing link.'
+    advice = 'Do not open this link or enter any login, OTP, or banking details. Open the company’s official website or app directly instead.'
+  } else if (riskLevel === 'MEDIUM') {
+    status = 'caution'
+    title = verdict === 'PHISHING' ? 'Suspicious Link' : 'Be Careful'
+    subtitle = verdict === 'PHISHING'
+      ? 'This link triggered warning signals worth verifying before opening.'
+      : 'Some domain or link signals could not be fully verified — proceed cautiously.'
+    advice = 'Only open this link if you completely trust who sent it, and never enter passwords or financial details on unfamiliar pages.'
+  }
+
+  const urlBadges = [
+    {
+      label: 'HTTPS',
+      status: isHttps ? 'safe' : 'danger',
+      text: isHttps ? 'HTTPS Encrypted' : 'No HTTPS',
+    },
+    {
+      label: 'SSL',
+      status: sslValid === true ? 'safe' : sslValid === false ? 'danger' : 'caution',
+      text: sslValid === true ? 'SSL Valid' : sslValid === false ? 'SSL Invalid' : 'SSL Unverified',
+    },
+    {
+      label: 'Age',
+      status: domainAgeDays === null ? 'caution' : domainAgeDays < 30 ? 'danger' : domainAgeDays > 365 ? 'safe' : 'caution',
+      text: domainAgeDays !== null ? `Age: ${domainAgeDays}d` : 'Age: Unknown',
+    },
+    {
+      label: 'DNS',
+      status: dnsResolves ? 'safe' : 'caution',
+      text: dnsResolves ? 'DNS Active' : 'DNS Unresolved',
+    },
+  ]
+
+  if (hasIpAddress) {
+    urlBadges.push({ label: 'IP', status: 'danger', text: 'Raw IP Host' })
+  }
+  if (isShortened) {
+    urlBadges.push({ label: 'Shortener', status: 'caution', text: 'Shortened Link' })
+  }
+
+  const checks = [
+    {
+      label: 'Website Security (HTTPS & SSL)',
+      status: sslValid === false ? 'danger' : isHttps && sslValid === true ? 'safe' : !isHttps ? 'danger' : 'caution',
+      text: !isHttps
+        ? 'Link uses unencrypted HTTP instead of HTTPS'
+        : sslValid === true
+          ? 'Encrypted HTTPS with a valid, non-expired SSL certificate'
+          : sslValid === false
+            ? 'HTTPS SSL certificate failed validation or port 443 refused connection'
+            : 'Uses HTTPS, but live SSL verification timed out or was skipped',
+    },
+    {
+      label: 'Domain Age & DNS',
+      status: domainAgeDays !== null && domainAgeDays < 30
+        ? 'danger'
+        : !dnsResolves || domainAgeDays === null || domainAgeDays <= 365
+          ? 'caution'
+          : 'safe',
+      text: !dnsResolves
+        ? 'Domain did not resolve in DNS (analyzed via URL pattern model)'
+        : domainAgeDays !== null
+          ? `Domain resolves in DNS and was registered ${domainAgeDays} days ago`
+          : 'Domain resolves in DNS (RDAP registration age unavailable)',
+    },
+    {
+      label: 'URL Structure & AI Pattern',
+      status: verdict === 'PHISHING'
+        ? (riskLevel === 'HIGH' ? 'danger' : 'caution')
+        : (hasIpAddress || isShortened ? 'caution' : 'safe'),
+      text: `URL length ${urlLength} chars • AI model phishing score ${(modelProbability * 100).toFixed(1)}%${isShortened ? ' • Shortened URL' : ''}${hasIpAddress ? ' • Raw IP address' : ''}`,
+    },
+  ]
+
+  return {
+    type: 'link',
+    status,
+    title,
+    subtitle,
+    confidence,
+    verdict,
+    riskLevel,
+    phishingProbability,
+    modelProbability,
+    originalUrl: analyzedUrl,
+    realDomain: domain,
+    urlBadges,
+    checks,
+    reasons,
+    advice,
+  }
+}
+
 const tabConfig = {
   message: { label: 'Check a Message', icon: 'message' },
   link: { label: 'Check a Link', icon: 'link' },
@@ -37,7 +254,9 @@ function Icon({ name, className = 'w-5 h-5' }) {
 function App() {
   const [activeTab, setActiveTab] = useState('message')
   const [messageText, setMessageText] = useState('')
+  const [messageError, setMessageError] = useState('')
   const [linkUrl, setLinkUrl] = useState('')
+  const [linkError, setLinkError] = useState('')
   const [selectedPhoto, setSelectedPhoto] = useState({ dataUrl: null, fileName: '', sampleType: null, rawFile: null })
   const [view, setView] = useState('input')
   const [loadingTitle, setLoadingTitle] = useState('')
@@ -64,10 +283,16 @@ function App() {
 
   const switchTab = (tab) => {
     setActiveTab(tab)
+    setMessageError('')
+    setLinkError('')
     setView('input')
   }
 
-  const resetToInput = () => setView('input')
+  const resetToInput = () => {
+    setMessageError('')
+    setLinkError('')
+    setView('input')
+  }
   const resetToHome = (event) => {
     event?.preventDefault?.()
     resetToInput()
@@ -78,30 +303,43 @@ function App() {
     const clean = text.trim()
     if (!clean) return showToast('Please paste a message or try one of the examples first.')
     setMessageText(clean)
-    setLoadingTitle('Reading the message for common scam tricks...')
+    setMessageError('')
+    setLoadingTitle('Analyzing message with our scam detection AI...')
     setView('loading')
-    await new Promise((resolve) => window.setTimeout(resolve, 900))
-    const newResult = buildMessageHeuristicResult(clean)
-    saveRecent('message', clean, newResult)
-    setResult(newResult)
-    setView('result')
+
+    try {
+      const data = await postDetectEndpoint('/api/detect-smishing', { text: clean })
+      const newResult = mapSmishingResponseToResult(clean, data)
+      saveRecent('message', clean, newResult)
+      setResult(newResult)
+      setView('result')
+    } catch (error) {
+      const friendlyMessage = error?.message || 'Unable to analyze this message right now. Please try again.'
+      setMessageError(friendlyMessage)
+      setView('input')
+      showToast(friendlyMessage)
+    }
   }
 
   const runLinkCheck = async (url = linkUrl) => {
     const clean = url.trim()
     if (!clean) return showToast('Please paste a website link or try an example first.')
     setLinkUrl(clean)
-    setLoadingTitle('Checking where this link actually goes...')
+    setLinkError('')
+    setLoadingTitle('Inspecting link with URLBERT AI & live domain checks...')
     setView('loading')
-    await new Promise((resolve) => window.setTimeout(resolve, 900))
+
     try {
-      const newResult = buildLinkHeuristicResult(clean)
+      const data = await postDetectEndpoint('/api/detect-url', { url: clean })
+      const newResult = mapUrlResponseToResult(clean, data)
       saveRecent('link', clean, newResult)
       setResult(newResult)
       setView('result')
     } catch (error) {
+      const friendlyMessage = error?.message || 'Unable to analyze this link right now. Please try again.'
+      setLinkError(friendlyMessage)
       setView('input')
-      showToast(error.message)
+      showToast(friendlyMessage)
     }
   }
 
@@ -146,24 +384,39 @@ function App() {
 
   const renderMessageSpecific = () => {
     if (!result) return null
-    const unique = [...new Set(result.matchedPhrases)].sort((a, b) => b.length - a.length)
-    let text = result.originalText
-    const parts = []
-    let remaining = text
-    unique.forEach((phrase) => {
-      const index = remaining.toLowerCase().indexOf(phrase)
-      if (index >= 0) {
-        parts.push(remaining.slice(0, index))
-        parts.push(<span key={phrase} className={result.status === 'danger' ? 'highlight-danger' : 'highlight-caution'}>{remaining.slice(index, index + phrase.length)}</span>)
-        remaining = remaining.slice(index + phrase.length)
-      }
-    })
-    parts.push(remaining)
+    const unique = [...new Set(result.matchedPhrases || [])]
+    let parts = [result.originalText]
+    if (unique.length > 0) {
+      const escaped = unique
+        .sort((a, b) => b.length - a.length)
+        .map((phrase) => {
+          const safe = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          const prefix = /^\w/.test(phrase) ? '\\b' : ''
+          const suffix = /\w$/.test(phrase) ? '\\b' : ''
+          return `${prefix}${safe}${suffix}`
+        })
+      const matcher = new RegExp(`(${escaped.join('|')})`, 'gi')
+      parts = result.originalText.split(matcher).map((segment, idx) =>
+        idx % 2 === 1 ? (
+          <span key={`${idx}-${segment}`} className={result.status === 'danger' ? 'highlight-danger' : 'highlight-caution'}>
+            {segment}
+          </span>
+        ) : (
+          segment
+        ),
+      )
+    }
     return (
       <div className="rounded-2xl bg-white border border-hairline p-5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-display text-sm font-bold text-ink">Message you checked</h3>
-          <span className="text-xs text-muted">{result.matchedPhrases.length ? 'Highlighted words show what stood out as a warning sign.' : 'No suspicious words were flagged in this message.'}</span>
+          <span className="text-xs text-muted">
+            {unique.length > 0
+              ? 'Highlighted words show warning signs spotted in the text.'
+              : result.verdict === 'SCAM'
+                ? 'Flagged by our AI scam detection model.'
+                : 'No suspicious words were flagged in this message.'}
+          </span>
         </div>
         <p className="text-sm sm:text-base text-ink leading-relaxed bg-[#FAF9F7] p-4 rounded-xl border border-hairline break-words">{parts}</p>
       </div>
@@ -176,6 +429,24 @@ function App() {
         <div className="text-xs font-medium text-muted mb-1">Where this link actually goes</div>
         <div className="font-display text-base sm:text-lg font-bold text-ink break-all">{result.realDomain}</div>
         <div className="text-xs text-muted mt-1 break-all">{result.originalUrl}</div>
+        {result.urlBadges?.length > 0 && (
+          <div className="flex flex-wrap gap-2 mt-3">
+            {result.urlBadges.map((badge) => (
+              <span
+                key={badge.label}
+                className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${
+                  badge.status === 'safe'
+                    ? 'bg-safe-bg text-safe-text border-safe-border'
+                    : badge.status === 'caution'
+                      ? 'bg-caution-bg text-caution-text border-caution-border'
+                      : 'bg-danger-bg text-danger-text border-danger-border'
+                }`}
+              >
+                {badge.text}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
       <div className="px-1">
         {result.checks.map((check) => (
@@ -249,7 +520,13 @@ function App() {
             <div className="animate-gentle-in">
               {activeTab === 'message' && (
                 <div className="space-y-4">
-                  <textarea value={messageText} onChange={(event) => setMessageText(event.target.value)} rows="5" placeholder="Paste the text message, WhatsApp message, or email here..." className="w-full rounded-2xl bg-[#FAF9F7] border border-hairline focus:bg-white focus:border-brand focus:ring-4 focus:ring-blue-500/10 outline-none p-4 sm:p-5 text-base text-ink placeholder-gray-400 leading-relaxed transition resize-y" />
+                  <textarea value={messageText} onChange={(event) => { setMessageText(event.target.value); if (messageError) setMessageError('') }} rows="5" placeholder="Paste the text message, WhatsApp message, or email here..." className="w-full rounded-2xl bg-[#FAF9F7] border border-hairline focus:bg-white focus:border-brand focus:ring-4 focus:ring-blue-500/10 outline-none p-4 sm:p-5 text-base text-ink placeholder-gray-400 leading-relaxed transition resize-y" />
+                  {messageError && (
+                    <div role="alert" className="rounded-2xl bg-danger-bg border border-danger-border text-danger-text px-4 py-3 text-sm flex items-start gap-2.5">
+                      <Icon name="danger" className="w-4 h-4 mt-0.5 shrink-0" />
+                      <span>{messageError}</span>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <span className="text-xs font-medium text-muted mr-1">Try an example:</span>
                     {[['otp','Urgent Bank OTP'],['prize','Fake Prize Message'],['delivery','Normal Delivery Update']].map(([key,label]) => <button key={key} type="button" onClick={() => runMessageCheck(MESSAGE_EXAMPLES[key])} className="px-3 py-1.5 rounded-full text-xs font-medium bg-[#FAF9F7] hover:bg-blue-50 text-ink hover:text-brand border border-hairline hover:border-blue-200 transition cursor-pointer">{label}</button>)}
@@ -265,8 +542,14 @@ function App() {
                 <div className="space-y-4">
                   <div className="relative">
                     <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none text-gray-400"><Icon name="link" className="w-5 h-5" /></div>
-                    <input value={linkUrl} onChange={(event) => setLinkUrl(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && runLinkCheck()} type="text" placeholder="Paste a website link (e.g., https://example.com)..." className="w-full pl-12 pr-4 py-4 rounded-2xl bg-[#FAF9F7] border border-hairline focus:bg-white focus:border-brand focus:ring-4 focus:ring-blue-500/10 outline-none text-base text-ink placeholder-gray-400 transition" />
+                    <input value={linkUrl} onChange={(event) => { setLinkUrl(event.target.value); if (linkError) setLinkError('') }} onKeyDown={(event) => event.key === 'Enter' && runLinkCheck()} type="text" placeholder="Paste a website link (e.g., https://example.com)..." className="w-full pl-12 pr-4 py-4 rounded-2xl bg-[#FAF9F7] border border-hairline focus:bg-white focus:border-brand focus:ring-4 focus:ring-blue-500/10 outline-none text-base text-ink placeholder-gray-400 transition" />
                   </div>
+                  {linkError && (
+                    <div role="alert" className="rounded-2xl bg-danger-bg border border-danger-border text-danger-text px-4 py-3 text-sm flex items-start gap-2.5">
+                      <Icon name="danger" className="w-4 h-4 mt-0.5 shrink-0" />
+                      <span>{linkError}</span>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <span className="text-xs font-medium text-muted mr-1">Try an example:</span>
                     {[['bank','Fake Bank Login'],['short','Suspicious Short Link'],['wiki','Official Wikipedia']].map(([key,label]) => <button key={key} type="button" onClick={() => runLinkCheck(LINK_EXAMPLES[key])} className="px-3 py-1.5 rounded-full text-xs font-medium bg-[#FAF9F7] hover:bg-blue-50 text-ink hover:text-brand border border-hairline hover:border-blue-200 transition cursor-pointer">{label}</button>)}
@@ -331,7 +614,23 @@ function App() {
               <div className={`rounded-2xl p-5 sm:p-6 border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${palette.banner}`}>
                 <div className="flex items-start gap-4">
                   <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${palette.icon}`}><Icon name={palette.iconName} className="w-6 h-6" /></div>
-                  <div><span className="text-xs font-medium uppercase tracking-wide opacity-80">{({ message: 'Message Check', link: 'Link Check', photo: 'Photo Check' })[result.type]}</span><h2 className="font-display text-xl sm:text-2xl font-bold leading-snug mt-0.5">{result.title}</h2><p className="text-sm mt-1 leading-relaxed opacity-90">{result.subtitle}</p></div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium uppercase tracking-wide opacity-80">{({ message: 'Message Check', link: 'Link Check', photo: 'Photo Check' })[result.type]}</span>
+                      {result.verdict && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wide bg-white/80 border border-black/10">
+                          Verdict: {result.verdict}
+                        </span>
+                      )}
+                      {result.riskLevel && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wide bg-white/80 border border-black/10">
+                          Risk: {result.riskLevel}
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="font-display text-xl sm:text-2xl font-bold leading-snug mt-0.5">{result.title}</h2>
+                    <p className="text-sm mt-1 leading-relaxed opacity-90">{result.subtitle}</p>
+                  </div>
                 </div>
                 <div className="sm:w-44 shrink-0 bg-white/80 rounded-xl p-3 border border-black/5">
                   <div className="flex items-center justify-between text-xs font-semibold mb-1.5"><span className="text-muted">Confidence</span><span className="text-ink">{result.confidence}% confident</span></div>

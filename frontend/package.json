@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "homepage": "https://Sultan-06.github.io/Mini-Project-Sentinal-ai/",
+  "homepage": "https://Sultan-06.github.io/SENTINAL-MINI/",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
